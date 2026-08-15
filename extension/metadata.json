@@ -1,0 +1,9 @@
+{
+  "name": "Paws Off",
+  "description": "Temporarily block keyboard, touchpad, and mouse input while keeping the desktop visible.",
+  "uuid": "paws-off@lucafucci.github.com",
+  "settings-schema": "org.gnome.shell.extensions.paws-off",
+  "shell-version": ["45", "46", "47", "48", "49", "50"],
+  "url": "https://github.com/lucafucci/paws-off",
+  "version": 1
+}

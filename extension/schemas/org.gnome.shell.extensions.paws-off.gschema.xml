@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<schemalist>
+  <schema id="org.gnome.shell.extensions.paws-off" path="/org/gnome/shell/extensions/paws-off/">
+    <key name="toggle-lock" type="as">
+      <default><![CDATA[['<Control><Alt>k']]]></default>
+      <summary>Toggle the input lock</summary>
+      <description>Keyboard shortcut used to lock or unlock all input.</description>
+    </key>
+    <key name="safety-timeout" type="u">
+      <default>300</default>
+      <range min="10" max="86400"/>
+      <summary>Safety timeout</summary>
+      <description>Automatically unlock input after this many seconds.</description>
+    </key>
+  </schema>
+</schemalist>
