@@ -4,7 +4,17 @@
     <key name="toggle-lock" type="as">
       <default><![CDATA[['<Control><Alt>k']]]></default>
       <summary>Toggle the input lock</summary>
-      <description>Keyboard shortcut used to lock or unlock all input.</description>
+      <description>Keyboard shortcut used to apply the selected lock mode or unlock input.</description>
+    </key>
+    <key name="lock-mode" type="s">
+      <default>'all'</default>
+      <choices>
+        <choice value="all"/>
+        <choice value="keyboard"/>
+        <choice value="keyboard-touchpad"/>
+      </choices>
+      <summary>Selected lock mode</summary>
+      <description>Input devices blocked when the lock is activated.</description>
     </key>
     <key name="safety-timeout" type="u">
       <default>300</default>

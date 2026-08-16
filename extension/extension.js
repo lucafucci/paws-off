@@ -10,16 +10,21 @@ import * as PanelMenu from 'resource:///org/gnome/shell/ui/panelMenu.js';
 import * as PopupMenu from 'resource:///org/gnome/shell/ui/popupMenu.js';
 
 
-const REQUIRED_GRAB = Clutter.GrabState.KEYBOARD | Clutter.GrabState.POINTER;
 const EMERGENCY_WINDOW_SECONDS = 3;
+const MODES = new Set(['all', 'keyboard', 'keyboard-touchpad']);
+const MODE_LABELS = {
+    all: 'Keyboard + touchpad + mouse',
+    keyboard: 'Keyboard only',
+    'keyboard-touchpad': 'Keyboard + touchpad',
+};
 
 
 export default class PawsOffExtension extends Extension {
     enable() {
         this._settings = this.getSettings();
         this._locked = false;
-        this._blocker = null;
-        this._grab = null;
+        this._activeMode = null;
+        this._selectedMode = this._normaliseMode(this._settings.get_string('lock-mode'));
         this._timeoutId = 0;
         this._pendingLockId = 0;
         this._selfTestId = 0;
@@ -35,15 +40,31 @@ export default class PawsOffExtension extends Extension {
         });
         this._indicator.add_child(this._icon);
 
-        this._statusItem = new PopupMenu.PopupMenuItem('Keyboard and mouse are free', {
+        this._statusItem = new PopupMenu.PopupMenuItem('Input is free', {
             reactive: false,
         });
         this._indicator.menu.addMenuItem(this._statusItem);
+        this._indicator.menu.addMenuItem(new PopupMenu.PopupSeparatorMenuItem());
+
+        this._modeItems = new Map();
+        for (const mode of ['all', 'keyboard', 'keyboard-touchpad']) {
+            const item = new PopupMenu.PopupMenuItem(MODE_LABELS[mode]);
+            item.connect('activate', () => this._selectMode(mode));
+            this._indicator.menu.addMenuItem(item);
+            this._modeItems.set(mode, item);
+        }
+
+        this._indicator.menu.addMenuItem(new PopupMenu.PopupSeparatorMenuItem());
         this._actionItem = this._indicator.menu.addAction(
-            'Block keyboard and mouse',
-            () => this._scheduleLock()
+            'Lock now',
+            () => this._toggleFromMenu()
         );
         Main.panel.addToStatusArea(this.uuid, this._indicator);
+
+        this._capturedEventId = global.stage.connect(
+            'captured-event',
+            (_stage, event) => this._onCapturedEvent(event)
+        );
 
         Main.wm.addKeybinding(
             'toggle-lock',
@@ -53,13 +74,12 @@ export default class PawsOffExtension extends Extension {
             () => this._toggleFromShortcut()
         );
 
+        this._updateIndicator();
+
         if (GLib.getenv('PAWS_OFF_SELF_TEST') === '1') {
             this._selfTestId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 500, () => {
                 this._selfTestId = 0;
-                this._lock(false);
-                console.log(`[Paws Off self-test] modal grab acquired: ${this._locked}`);
-                this._unlock(false);
-                console.log(`[Paws Off self-test] modal grab released: ${!this._locked}`);
+                this._runSelfTest();
                 return GLib.SOURCE_REMOVE;
             });
         }
@@ -76,78 +96,67 @@ export default class PawsOffExtension extends Extension {
         }
         this._unlock(false);
         Main.wm.removeKeybinding('toggle-lock');
+        if (this._capturedEventId) {
+            global.stage.disconnect(this._capturedEventId);
+            this._capturedEventId = 0;
+        }
         this._indicator?.destroy();
         this._indicator = null;
         this._icon = null;
         this._statusItem = null;
         this._actionItem = null;
+        this._modeItems = null;
         this._settings = null;
     }
 
-    _scheduleLock() {
-        if (this._locked || this._pendingLockId)
-            return;
-
-        // The panel menu briefly owns a grab while closing. Wait for it.
-        this._pendingLockId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 200, () => {
-            this._pendingLockId = 0;
-            this._lock();
-            return GLib.SOURCE_REMOVE;
-        });
+    _normaliseMode(mode) {
+        return MODES.has(mode) ? mode : 'all';
     }
 
-    _toggle() {
+    _selectMode(mode) {
         if (this._locked)
+            return;
+
+        this._selectedMode = this._normaliseMode(mode);
+        this._settings.set_string('lock-mode', this._selectedMode);
+        this._updateIndicator();
+    }
+
+    _toggleFromMenu() {
+        if (this._locked) {
             this._unlock();
-        else
-            this._lock(false);
+            return;
+        }
+
+        if (this._pendingLockId)
+            return;
+
+        // Give the panel menu time to close before filtering input.
+        this._pendingLockId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 200, () => {
+            this._pendingLockId = 0;
+            this._lock(this._selectedMode, false);
+            return GLib.SOURCE_REMOVE;
+        });
     }
 
     _toggleFromShortcut() {
         if (this._locked)
             this._unlock();
         else
-            this._lock(true);
+            this._lock(this._selectedMode, true);
     }
 
-    _lock(fromShortcut = false) {
+    _lock(mode, fromShortcut = false) {
         if (this._locked)
             return;
 
+        this._activeMode = this._normaliseMode(mode);
         this._escapePresses = [];
         this._rightClicks = [];
         this._unlockArmed = !fromShortcut;
         this._activationHeld = fromShortcut
             ? {ctrl: true, alt: true, key: true}
             : null;
-        this._blocker = new St.Widget({
-            reactive: true,
-            can_focus: true,
-            x: 0,
-            y: 0,
-            width: global.stage.width,
-            height: global.stage.height,
-        });
-        Main.uiGroup.add_child(this._blocker);
-        this._blocker.connect('key-press-event', (_actor, event) =>
-            this._onKeyPress(event));
-        this._blocker.connect('key-release-event', (_actor, event) =>
-            this._onKeyRelease(event));
-        this._blocker.connect('button-press-event', (_actor, event) =>
-            this._onButtonPress(event));
-
-        this._grab = Main.pushModal(this._blocker);
-        const seatState = this._grab.get_seat_state();
-        if ((seatState & REQUIRED_GRAB) !== REQUIRED_GRAB) {
-            Main.popModal(this._grab);
-            this._grab = null;
-            this._blocker.destroy();
-            this._blocker = null;
-            Main.notify('Paws Off', 'Could not block both keyboard and pointer input.');
-            return;
-        }
-
-        this._blocker.grab_key_focus();
         this._locked = true;
         this._updateIndicator();
 
@@ -158,10 +167,30 @@ export default class PawsOffExtension extends Extension {
             Main.notify('Paws Off', 'Input restored by the safety timeout.');
             return GLib.SOURCE_REMOVE;
         });
+
+        const description = MODE_LABELS[this._activeMode].toLowerCase();
         Main.notify(
             'Paws Off',
-            'Input blocked. Unlock with Ctrl+Alt+K, Esc ×5, or right-click ×3.'
+            `${description} blocked. Unlock with Ctrl+Alt+K or Esc ×5.`
         );
+    }
+
+    _onCapturedEvent(event) {
+        if (!this._locked)
+            return Clutter.EVENT_PROPAGATE;
+
+        const type = event.type();
+        if (type === Clutter.EventType.KEY_PRESS)
+            return this._onKeyPress(event);
+        if (type === Clutter.EventType.KEY_RELEASE)
+            return this._onKeyRelease(event);
+
+        if (this._activeMode === 'all' && type === Clutter.EventType.BUTTON_PRESS)
+            this._onButtonPress(event);
+
+        return this._shouldBlockEvent(event)
+            ? Clutter.EVENT_STOP
+            : Clutter.EVENT_PROPAGATE;
     }
 
     _onKeyPress(event) {
@@ -208,14 +237,33 @@ export default class PawsOffExtension extends Extension {
     }
 
     _onButtonPress(event) {
-        if (event.get_button() === 3) {
-            const now = GLib.get_monotonic_time() / 1_000_000;
-            this._rightClicks = this._recent(this._rightClicks, now);
-            this._rightClicks.push(now);
-            if (this._rightClicks.length >= 3)
-                this._unlock();
-        }
-        return Clutter.EVENT_STOP;
+        if (event.get_button() !== 3)
+            return;
+
+        const now = GLib.get_monotonic_time() / 1_000_000;
+        this._rightClicks = this._recent(this._rightClicks, now);
+        this._rightClicks.push(now);
+        if (this._rightClicks.length >= 3)
+            this._unlock();
+    }
+
+    _shouldBlockEvent(event) {
+        const type = event.type();
+        if (type === Clutter.EventType.KEY_PRESS || type === Clutter.EventType.KEY_RELEASE)
+            return true;
+
+        if (this._activeMode === 'keyboard')
+            return false;
+
+        const device = event.get_source_device?.();
+        const deviceType = device?.get_device_type?.() ?? device?.device_type;
+        if (deviceType === Clutter.InputDeviceType.TOUCHPAD_DEVICE)
+            return this._activeMode === 'all' || this._activeMode === 'keyboard-touchpad';
+
+        if (deviceType === Clutter.InputDeviceType.POINTER_DEVICE)
+            return this._activeMode === 'all';
+
+        return false;
     }
 
     _recent(timestamps, now) {
@@ -231,12 +279,7 @@ export default class PawsOffExtension extends Extension {
             return;
 
         this._locked = false;
-        if (this._grab) {
-            Main.popModal(this._grab);
-            this._grab = null;
-        }
-        this._blocker?.destroy();
-        this._blocker = null;
+        this._activeMode = null;
         this._unlockArmed = false;
         this._activationHeld = null;
         this._updateIndicator();
@@ -245,16 +288,48 @@ export default class PawsOffExtension extends Extension {
     }
 
     _updateIndicator() {
+        const ornament = PopupMenu.Ornament;
+        for (const [mode, item] of this._modeItems) {
+            item.setOrnament(mode === this._selectedMode ? ornament.DOT : ornament.NONE);
+            item.setSensitive(!this._locked);
+        }
+
         if (this._locked) {
             this._icon.icon_name = 'system-lock-screen-symbolic';
-            this._statusItem.label.text = 'Keyboard and mouse are blocked';
-            this._actionItem.label.text = 'Unlock with Ctrl+Alt+K';
-            this._actionItem.setSensitive(false);
+            this._statusItem.label.text = `${MODE_LABELS[this._activeMode]} blocked`;
+            this._actionItem.label.text = 'Unlock';
         } else {
             this._icon.icon_name = 'input-keyboard-symbolic';
-            this._statusItem.label.text = 'Keyboard and mouse are free';
-            this._actionItem.label.text = 'Block keyboard and mouse';
-            this._actionItem.setSensitive(true);
+            this._statusItem.label.text = `Ready: ${MODE_LABELS[this._selectedMode]}`;
+            this._actionItem.label.text = 'Lock now';
         }
+    }
+
+    _runSelfTest() {
+        const keyboardEvent = {
+            type: () => Clutter.EventType.KEY_PRESS,
+            get_source_device: () => null,
+        };
+        const pointerEvent = deviceType => ({
+            type: () => Clutter.EventType.MOTION,
+            get_source_device: () => ({get_device_type: () => deviceType}),
+        });
+        const touchpadEvent = pointerEvent(Clutter.InputDeviceType.TOUCHPAD_DEVICE);
+        const mouseEvent = pointerEvent(Clutter.InputDeviceType.POINTER_DEVICE);
+
+        const expected = {
+            all: [true, true, true],
+            keyboard: [true, false, false],
+            'keyboard-touchpad': [true, true, false],
+        };
+        let passed = true;
+        for (const [mode, result] of Object.entries(expected)) {
+            this._activeMode = mode;
+            const actual = [keyboardEvent, touchpadEvent, mouseEvent]
+                .map(event => this._shouldBlockEvent(event));
+            passed &&= actual.every((value, index) => value === result[index]);
+        }
+        this._activeMode = null;
+        console.log(`[Paws Off self-test] selective input filters: ${passed}`);
     }
 }

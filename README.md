@@ -2,15 +2,15 @@
 
 Keep curious paws away from your GNOME desktop without hiding what is on screen.
 
-Paws Off is a native GNOME Shell extension that temporarily blocks keyboard, touchpad, USB mouse, and Bluetooth mouse input. Press `Ctrl+Alt+K` to restore control.
+Paws Off is a native GNOME Shell extension that temporarily blocks selected input devices. Choose a mode from the top-bar indicator, then use the menu or `Ctrl+Alt+K` to lock and unlock.
 
 ## Features
 
 - Works on both Wayland and X11
 - Native GNOME top-bar indicator
-- One shortcut: `Ctrl+Alt+K` to lock or unlock
+- Three persistent modes: keyboard + touchpad + mouse, keyboard only, or keyboard + touchpad
+- One shortcut: `Ctrl+Alt+K` applies the selected mode or unlocks
 - Consistent locking from the shortcut or indicator menu
-- Blocks the keyboard and all pointer devices together
 - Emergency unlock with `Esc` five times or right-click three times
 - Automatic five-minute safety timeout
 - Shortcut autorepeat protection
@@ -38,11 +38,12 @@ gnome-extensions enable paws-off@lucafucci.github.com
 
 ## Usage
 
-- Press `Ctrl+Alt+K` while unlocked to block all input.
+- Choose the lock mode from the top-bar indicator. The choice is saved across logins.
+- Press `Ctrl+Alt+K` while unlocked to apply the selected mode.
 - Press `Ctrl+Alt+K` again to restore input.
-- Choose **Block keyboard and mouse** from the top-bar menu to lock with the pointer.
+- Choose **Lock now** from the top-bar menu for the same behaviour as the shortcut.
 
-Once pointer input is locked, use `Ctrl+Alt+K`, press `Esc` five times, or right-click three times to unlock. The safety timeout restores input automatically after five minutes.
+Use `Ctrl+Alt+K` or press `Esc` five times to unlock. When the mouse is blocked, right-click three times is an additional emergency unlock. The safety timeout restores input automatically after five minutes.
 
 ## Uninstall
 
@@ -52,4 +53,4 @@ Once pointer input is locked, use `Ctrl+Alt+K`, press `Esc` five times, or right
 
 ## How it works
 
-The extension uses GNOME Shell's modal input grab. Because it runs inside the compositor, the same implementation works under Mutter on Wayland and X11. Input is routed to a transparent Shell actor until an unlock gesture is recognized or the timeout expires.
+The extension filters input inside GNOME Shell before events reach applications. This lets it distinguish the keyboard, touchpad, and external mouse under Mutter on both Wayland and X11, without root access or direct access to input devices.
