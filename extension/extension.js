@@ -1,4 +1,5 @@
 import Clutter from 'gi://Clutter';
+import Gio from 'gi://Gio';
 import GLib from 'gi://GLib';
 import Meta from 'gi://Meta';
 import Shell from 'gi://Shell';
@@ -11,6 +12,9 @@ import * as PopupMenu from 'resource:///org/gnome/shell/ui/popupMenu.js';
 
 
 const EMERGENCY_WINDOW_SECONDS = 3;
+const INHIBIT_SUSPEND = 1 << 2;
+const INHIBIT_IDLE = 1 << 3;
+const KEEP_AWAKE_FLAGS = INHIBIT_SUSPEND | INHIBIT_IDLE;
 const MODES = new Set(['all', 'keyboard', 'keyboard-touchpad']);
 const MODE_LABELS = {
     all: 'Keyboard + touchpad + mouse',
@@ -32,6 +36,10 @@ export default class PawsOffExtension extends Extension {
         this._rightClicks = [];
         this._unlockArmed = false;
         this._activationHeld = null;
+        this._enabled = true;
+        this._awakeRequested = false;
+        this._inhibitPending = false;
+        this._inhibitCookie = null;
 
         this._indicator = new PanelMenu.Button(0.0, this.metadata.name, false);
         this._icon = new St.Icon({
@@ -59,6 +67,14 @@ export default class PawsOffExtension extends Extension {
             'Lock now',
             () => this._toggleFromMenu()
         );
+        this._indicator.menu.addMenuItem(new PopupMenu.PopupSeparatorMenuItem());
+        this._awakeItem = new PopupMenu.PopupSwitchMenuItem(
+            'Keep awake (no lock/suspend)',
+            false
+        );
+        this._awakeItem.connect('toggled', (_item, state) =>
+            this._toggleKeepAwake(state));
+        this._indicator.menu.addMenuItem(this._awakeItem);
         Main.panel.addToStatusArea(this.uuid, this._indicator);
 
         this._capturedEventId = global.stage.connect(
@@ -86,6 +102,9 @@ export default class PawsOffExtension extends Extension {
     }
 
     disable() {
+        this._enabled = false;
+        this._awakeRequested = false;
+        this._releaseAutomaticIdle(false);
         if (this._selfTestId) {
             GLib.Source.remove(this._selfTestId);
             this._selfTestId = 0;
@@ -105,6 +124,7 @@ export default class PawsOffExtension extends Extension {
         this._icon = null;
         this._statusItem = null;
         this._actionItem = null;
+        this._awakeItem = null;
         this._modeItems = null;
         this._settings = null;
     }
@@ -144,6 +164,85 @@ export default class PawsOffExtension extends Extension {
             this._unlock();
         else
             this._lock(this._selectedMode, true);
+    }
+
+    _toggleKeepAwake(state) {
+        this._awakeRequested = state;
+        if (state)
+            this._inhibitAutomaticIdle();
+        else
+            this._releaseAutomaticIdle();
+    }
+
+    _inhibitAutomaticIdle() {
+        if (this._inhibitCookie !== null || this._inhibitPending)
+            return;
+
+        this._inhibitPending = true;
+        Gio.DBus.session.call(
+            'org.gnome.SessionManager',
+            '/org/gnome/SessionManager',
+            'org.gnome.SessionManager',
+            'Inhibit',
+            new GLib.Variant('(susu)', [
+                'Paws Off',
+                0,
+                'Keep awake was enabled by the user',
+                KEEP_AWAKE_FLAGS,
+            ]),
+            new GLib.VariantType('(u)'),
+            Gio.DBusCallFlags.NONE,
+            -1,
+            null,
+            (connection, result) => {
+                this._inhibitPending = false;
+                let cookie;
+                try {
+                    [cookie] = connection.call_finish(result).deepUnpack();
+                } catch (error) {
+                    if (this._enabled && this._awakeRequested) {
+                        this._awakeRequested = false;
+                        this._awakeItem?.setToggleState(false);
+                        Main.notify('Paws Off', `Could not enable Keep awake: ${error.message}`);
+                    }
+                    return;
+                }
+
+                if (!this._enabled || !this._awakeRequested) {
+                    this._uninhibit(cookie);
+                    return;
+                }
+
+                this._inhibitCookie = cookie;
+                Main.notify('Paws Off', 'Automatic screen lock and suspend are disabled.');
+            }
+        );
+    }
+
+    _releaseAutomaticIdle(notify = true) {
+        if (this._inhibitCookie === null)
+            return;
+
+        const cookie = this._inhibitCookie;
+        this._inhibitCookie = null;
+        this._uninhibit(cookie);
+        if (notify)
+            Main.notify('Paws Off', 'Automatic screen lock and suspend are restored.');
+    }
+
+    _uninhibit(cookie) {
+        Gio.DBus.session.call(
+            'org.gnome.SessionManager',
+            '/org/gnome/SessionManager',
+            'org.gnome.SessionManager',
+            'Uninhibit',
+            new GLib.Variant('(u)', [cookie]),
+            null,
+            Gio.DBusCallFlags.NONE,
+            -1,
+            null,
+            null
+        );
     }
 
     _lock(mode, fromShortcut = false) {

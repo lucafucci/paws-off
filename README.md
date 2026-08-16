@@ -8,6 +8,7 @@ Paws Off is a native GNOME Shell extension that temporarily blocks selected inpu
 
 - Works on both Wayland and X11
 - Native GNOME top-bar indicator
+- Optional **Keep awake** switch to prevent automatic screen lock and suspend
 - Three persistent modes: keyboard + touchpad + mouse, keyboard only, or keyboard + touchpad
 - One shortcut: `Ctrl+Alt+K` applies the selected mode or unlocks
 - Consistent locking from the shortcut or indicator menu
@@ -44,6 +45,8 @@ gnome-extensions enable paws-off@lucafucci.github.com
 - Choose **Lock now** from the top-bar menu for the same behaviour as the shortcut.
 
 Use `Ctrl+Alt+K` or press `Esc` five times to unlock. When the mouse is blocked, right-click three times is an additional emergency unlock. The safety timeout restores input automatically after five minutes.
+
+Enable **Keep awake (no lock/suspend)** while a long-running job is active. It affects only automatic idle behaviour and resets to off at the next login or when the extension is disabled.
 
 ## Uninstall
 
