@@ -1,12 +1,15 @@
 import Clutter from 'gi://Clutter';
 import Gio from 'gi://Gio';
 import GLib from 'gi://GLib';
+import GObject from 'gi://GObject';
 import Meta from 'gi://Meta';
 import Shell from 'gi://Shell';
 import St from 'gi://St';
 
 import {Extension} from 'resource:///org/gnome/shell/extensions/extension.js';
+import * as Dialog from 'resource:///org/gnome/shell/ui/dialog.js';
 import * as Main from 'resource:///org/gnome/shell/ui/main.js';
+import * as ModalDialog from 'resource:///org/gnome/shell/ui/modalDialog.js';
 import * as PanelMenu from 'resource:///org/gnome/shell/ui/panelMenu.js';
 import * as PopupMenu from 'resource:///org/gnome/shell/ui/popupMenu.js';
 
@@ -15,12 +18,43 @@ const EMERGENCY_WINDOW_SECONDS = 3;
 const INHIBIT_SUSPEND = 1 << 2;
 const INHIBIT_IDLE = 1 << 3;
 const KEEP_AWAKE_FLAGS = INHIBIT_SUSPEND | INHIBIT_IDLE;
+const DEFAULT_SHORTCUT = '<Control><Alt>k';
+const SHORTCUT_MODIFIER_MASK =
+    Clutter.ModifierType.SHIFT_MASK |
+    Clutter.ModifierType.CONTROL_MASK |
+    Clutter.ModifierType.MOD1_MASK |
+    Clutter.ModifierType.SUPER_MASK;
+const REQUIRED_SHORTCUT_MODIFIER_MASK =
+    Clutter.ModifierType.CONTROL_MASK |
+    Clutter.ModifierType.MOD1_MASK |
+    Clutter.ModifierType.SUPER_MASK;
 const MODES = new Set(['all', 'keyboard', 'keyboard-touchpad']);
 const MODE_LABELS = {
     all: 'Keyboard + touchpad + mouse',
     keyboard: 'Keyboard only',
     'keyboard-touchpad': 'Keyboard + touchpad',
 };
+
+const ShortcutEntry = GObject.registerClass({
+    Signals: {
+        'shortcut-captured': {
+            param_types: [GObject.TYPE_UINT, GObject.TYPE_UINT],
+        },
+    },
+}, class ShortcutEntry extends St.Entry {
+    vfunc_captured_event(event) {
+        if (event.type() !== Clutter.EventType.KEY_PRESS)
+            return Clutter.EVENT_PROPAGATE;
+
+        const symbol = event.get_key_symbol();
+        const modifiers = event.get_state() & SHORTCUT_MODIFIER_MASK;
+        if (symbol === Clutter.KEY_Escape && modifiers === 0)
+            return Clutter.EVENT_PROPAGATE;
+
+        this.emit('shortcut-captured', modifiers, symbol);
+        return Clutter.EVENT_STOP;
+    }
+});
 
 
 export default class PawsOffExtension extends Extension {
@@ -40,6 +74,8 @@ export default class PawsOffExtension extends Extension {
         this._awakeRequested = false;
         this._inhibitPending = false;
         this._inhibitCookie = null;
+        this._dialog = null;
+        this._dialogOpenId = 0;
 
         this._indicator = new PanelMenu.Button(0.0, this.metadata.name, false);
         this._icon = new St.Icon({
@@ -75,7 +111,22 @@ export default class PawsOffExtension extends Extension {
         this._awakeItem.connect('toggled', (_item, state) =>
             this._toggleKeepAwake(state));
         this._indicator.menu.addMenuItem(this._awakeItem);
+
+        this._indicator.menu.addMenuItem(new PopupMenu.PopupSeparatorMenuItem());
+        this._shortcutItem = this._indicator.menu.addAction(
+            '',
+            () => this._queueDialog(() => this._showShortcutDialog())
+        );
+        this._helpItem = this._indicator.menu.addAction(
+            '?  How Paws Off works',
+            () => this._queueDialog(() => this._showHelpDialog())
+        );
         Main.panel.addToStatusArea(this.uuid, this._indicator);
+
+        this._shortcutChangedId = this._settings.connect(
+            'changed::toggle-lock',
+            () => this._updateShortcutItem()
+        );
 
         this._capturedEventId = global.stage.connect(
             'captured-event',
@@ -104,6 +155,12 @@ export default class PawsOffExtension extends Extension {
     disable() {
         this._enabled = false;
         this._awakeRequested = false;
+        this._dialog?.close();
+        this._dialog = null;
+        if (this._dialogOpenId) {
+            GLib.Source.remove(this._dialogOpenId);
+            this._dialogOpenId = 0;
+        }
         this._releaseAutomaticIdle(false);
         if (this._selfTestId) {
             GLib.Source.remove(this._selfTestId);
@@ -119,12 +176,18 @@ export default class PawsOffExtension extends Extension {
             global.stage.disconnect(this._capturedEventId);
             this._capturedEventId = 0;
         }
+        if (this._shortcutChangedId) {
+            this._settings.disconnect(this._shortcutChangedId);
+            this._shortcutChangedId = 0;
+        }
         this._indicator?.destroy();
         this._indicator = null;
         this._icon = null;
         this._statusItem = null;
         this._actionItem = null;
         this._awakeItem = null;
+        this._shortcutItem = null;
+        this._helpItem = null;
         this._modeItems = null;
         this._settings = null;
     }
@@ -172,6 +235,191 @@ export default class PawsOffExtension extends Extension {
             this._inhibitAutomaticIdle();
         else
             this._releaseAutomaticIdle();
+    }
+
+    _showShortcutDialog() {
+        if (this._dialog)
+            return;
+
+        const dialog = new ModalDialog.ModalDialog();
+        const content = new Dialog.MessageDialogContent({
+            title: 'Keyboard shortcut',
+            description: 'Press the new key combination. Use Ctrl, Alt, or Super with another key.',
+        });
+        const current = new St.Label({
+            text: `Current shortcut: ${this._formatShortcut(this._shortcut())}`,
+            x_align: Clutter.ActorAlign.CENTER,
+        });
+        const prompt = new ShortcutEntry({
+            style_class: 'modal-dialog-entry',
+            hint_text: 'Press a shortcut',
+            can_focus: true,
+            x_expand: true,
+        });
+        content.add_child(current);
+        content.add_child(prompt);
+        dialog.contentLayout.add_child(content);
+
+        dialog.addButton({
+            label: 'Cancel',
+            action: () => dialog.close(),
+            key: Clutter.KEY_Escape,
+        });
+        dialog.addButton({
+            label: 'Reset to Ctrl+Alt+K',
+            action: () => {
+                this._setShortcut(DEFAULT_SHORTCUT);
+                dialog.close();
+            },
+        });
+
+        prompt.connect('shortcut-captured', (_entry, modifiers, symbol) => {
+            if (this._isModifierKey(symbol)) {
+                prompt.hint_text = 'Now press another key';
+                return;
+            }
+
+            if ((modifiers & REQUIRED_SHORTCUT_MODIFIER_MASK) === 0) {
+                prompt.hint_text = 'Include Ctrl, Alt, or Super';
+                return;
+            }
+
+            const accelerator = Meta.accelerator_name(modifiers, symbol);
+            if (!accelerator) {
+                prompt.hint_text = 'That combination is not supported';
+                return;
+            }
+
+            this._setShortcut(accelerator);
+            dialog.close();
+        });
+
+        this._trackDialog(dialog);
+        dialog.setInitialKeyFocus(prompt);
+        if (!dialog.open()) {
+            dialog.destroy();
+            this._dialog = null;
+        }
+    }
+
+    _showHelpDialog() {
+        if (this._dialog)
+            return;
+
+        const shortcut = this._formatShortcut(this._shortcut());
+        const dialog = new ModalDialog.ModalDialog();
+        const content = new Dialog.MessageDialogContent({
+            title: 'How Paws Off works',
+            description:
+                'Choose which devices to block, then select “Lock now” or press ' +
+                `${shortcut}. Use the same shortcut to unlock.\n\n` +
+                'Emergency unlock: press Esc five times within three seconds. ' +
+                'When the mouse is blocked, three right-clicks also unlock it. ' +
+                'Input is restored automatically after five minutes.\n\n' +
+                '“Keep awake” prevents automatic screen lock and suspend. ' +
+                'Paws Off is not a security lock: the desktop remains visible.',
+        });
+        dialog.contentLayout.add_child(content);
+        dialog.addButton({
+            label: 'Close',
+            action: () => dialog.close(),
+            key: Clutter.KEY_Escape,
+        });
+
+        this._trackDialog(dialog);
+        if (!dialog.open()) {
+            dialog.destroy();
+            this._dialog = null;
+        }
+    }
+
+    _queueDialog(openDialog) {
+        if (this._dialog || this._dialogOpenId)
+            return;
+
+        this._indicator.menu.close();
+        this._dialogOpenId = GLib.idle_add(GLib.PRIORITY_DEFAULT_IDLE, () => {
+            this._dialogOpenId = 0;
+            if (this._enabled)
+                openDialog();
+            return GLib.SOURCE_REMOVE;
+        });
+    }
+
+    _trackDialog(dialog) {
+        this._dialog = dialog;
+        dialog.connect('closed', () => {
+            if (this._dialog === dialog)
+                this._dialog = null;
+        });
+    }
+
+    _isModifierKey(symbol) {
+        return [
+            Clutter.KEY_Shift_L,
+            Clutter.KEY_Shift_R,
+            Clutter.KEY_Control_L,
+            Clutter.KEY_Control_R,
+            Clutter.KEY_Alt_L,
+            Clutter.KEY_Alt_R,
+            Clutter.KEY_Meta_L,
+            Clutter.KEY_Meta_R,
+            Clutter.KEY_Super_L,
+            Clutter.KEY_Super_R,
+        ].includes(symbol);
+    }
+
+    _shortcut() {
+        return this._settings.get_strv('toggle-lock').find(value => value) ??
+            DEFAULT_SHORTCUT;
+    }
+
+    _setShortcut(accelerator) {
+        this._settings.set_strv('toggle-lock', [accelerator]);
+        Main.notify(
+            'Paws Off',
+            `Shortcut changed to ${this._formatShortcut(accelerator)}.`
+        );
+    }
+
+    _formatShortcut(accelerator) {
+        const names = {
+            control: 'Ctrl',
+            primary: 'Ctrl',
+            alt: 'Alt',
+            shift: 'Shift',
+            super: 'Super',
+            meta: 'Super',
+        };
+        const parts = [];
+        const key = accelerator.replace(/<([^>]+)>/g, (_match, modifier) => {
+            parts.push(names[modifier.toLowerCase()] ?? modifier);
+            return '';
+        });
+        const keyName = key
+            .replaceAll('_', ' ')
+            .replace(/^.$/, value => value.toUpperCase());
+        if (keyName)
+            parts.push(keyName);
+        return parts.join('+');
+    }
+
+    _matchesShortcut(event) {
+        const modifiers = event.get_state() & SHORTCUT_MODIFIER_MASK;
+        const accelerator = Meta.accelerator_name(modifiers, event.get_key_symbol());
+        return this._settings.get_strv('toggle-lock')
+            .some(value => this._normaliseAccelerator(value) ===
+                this._normaliseAccelerator(accelerator));
+    }
+
+    _normaliseAccelerator(accelerator) {
+        const value = accelerator.toLowerCase()
+            .replaceAll('<primary>', '<control>')
+            .replaceAll('<meta>', '<super>');
+        const modifiers = ['shift', 'control', 'alt', 'super']
+            .filter(modifier => value.includes(`<${modifier}>`));
+        const key = value.replace(/<[^>]+>/g, '');
+        return `${modifiers.join('+')}:${key}`;
     }
 
     _inhibitAutomaticIdle() {
@@ -254,7 +502,7 @@ export default class PawsOffExtension extends Extension {
         this._rightClicks = [];
         this._unlockArmed = !fromShortcut;
         this._activationHeld = fromShortcut
-            ? {ctrl: true, alt: true, key: true}
+            ? {modifiers: this._shortcutModifierMask(), key: true}
             : null;
         this._locked = true;
         this._updateIndicator();
@@ -270,7 +518,8 @@ export default class PawsOffExtension extends Extension {
         const description = MODE_LABELS[this._activeMode].toLowerCase();
         Main.notify(
             'Paws Off',
-            `${description} blocked. Unlock with Ctrl+Alt+K or Esc ×5.`
+            `${description} blocked. Unlock with ` +
+            `${this._formatShortcut(this._shortcut())} or Esc ×5.`
         );
     }
 
@@ -294,12 +543,7 @@ export default class PawsOffExtension extends Extension {
 
     _onKeyPress(event) {
         const symbol = event.get_key_symbol();
-        const modifiers = event.get_state();
-        const isUnlockKey = symbol === Clutter.KEY_k || symbol === Clutter.KEY_K;
-        const hasCtrl = (modifiers & Clutter.ModifierType.CONTROL_MASK) !== 0;
-        const hasAlt = (modifiers & Clutter.ModifierType.MOD1_MASK) !== 0;
-
-        if (this._unlockArmed && isUnlockKey && hasCtrl && hasAlt) {
+        if (this._unlockArmed && this._matchesShortcut(event)) {
             this._unlock();
             return Clutter.EVENT_STOP;
         }
@@ -319,20 +563,45 @@ export default class PawsOffExtension extends Extension {
             return Clutter.EVENT_STOP;
 
         const symbol = event.get_key_symbol();
-        if (symbol === Clutter.KEY_Control_L || symbol === Clutter.KEY_Control_R)
-            this._activationHeld.ctrl = false;
-        else if (symbol === Clutter.KEY_Alt_L || symbol === Clutter.KEY_Alt_R)
-            this._activationHeld.alt = false;
-        else if (symbol === Clutter.KEY_k || symbol === Clutter.KEY_K)
+        const modifier = this._modifierForKey(symbol);
+        if (modifier)
+            this._activationHeld.modifiers &= ~modifier;
+        else
             this._activationHeld.key = false;
 
-        if (!this._activationHeld.ctrl &&
-            !this._activationHeld.alt &&
+        if (this._activationHeld.modifiers === 0 &&
             !this._activationHeld.key) {
             this._activationHeld = null;
             this._unlockArmed = true;
         }
         return Clutter.EVENT_STOP;
+    }
+
+    _shortcutModifierMask() {
+        const accelerator = this._shortcut().toLowerCase();
+        let modifiers = 0;
+        if (accelerator.includes('<control>') || accelerator.includes('<primary>'))
+            modifiers |= Clutter.ModifierType.CONTROL_MASK;
+        if (accelerator.includes('<alt>'))
+            modifiers |= Clutter.ModifierType.MOD1_MASK;
+        if (accelerator.includes('<shift>'))
+            modifiers |= Clutter.ModifierType.SHIFT_MASK;
+        if (accelerator.includes('<super>') || accelerator.includes('<meta>'))
+            modifiers |= Clutter.ModifierType.SUPER_MASK;
+        return modifiers;
+    }
+
+    _modifierForKey(symbol) {
+        if (symbol === Clutter.KEY_Control_L || symbol === Clutter.KEY_Control_R)
+            return Clutter.ModifierType.CONTROL_MASK;
+        if (symbol === Clutter.KEY_Alt_L || symbol === Clutter.KEY_Alt_R)
+            return Clutter.ModifierType.MOD1_MASK;
+        if (symbol === Clutter.KEY_Shift_L || symbol === Clutter.KEY_Shift_R)
+            return Clutter.ModifierType.SHIFT_MASK;
+        if (symbol === Clutter.KEY_Meta_L || symbol === Clutter.KEY_Meta_R ||
+            symbol === Clutter.KEY_Super_L || symbol === Clutter.KEY_Super_R)
+            return Clutter.ModifierType.SUPER_MASK;
+        return 0;
     }
 
     _onButtonPress(event) {
@@ -402,6 +671,14 @@ export default class PawsOffExtension extends Extension {
             this._statusItem.label.text = `Ready: ${MODE_LABELS[this._selectedMode]}`;
             this._actionItem.label.text = 'Lock now';
         }
+        this._shortcutItem.setSensitive(!this._locked);
+        this._updateShortcutItem();
+    }
+
+    _updateShortcutItem() {
+        if (this._shortcutItem)
+            this._shortcutItem.label.text =
+                `Shortcut: ${this._formatShortcut(this._shortcut())}`;
     }
 
     _runSelfTest() {

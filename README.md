@@ -10,7 +10,8 @@ Paws Off is a native GNOME Shell extension that temporarily blocks selected inpu
 - Native GNOME top-bar indicator
 - Optional **Keep awake** switch to prevent automatic screen lock and suspend
 - Three persistent modes: keyboard + touchpad + mouse, keyboard only, or keyboard + touchpad
-- One shortcut: `Ctrl+Alt+K` applies the selected mode or unlocks
+- Configurable shortcut in the indicator menu (`Ctrl+Alt+K` by default)
+- Built-in `?` help explaining lock modes, recovery options, and Keep awake
 - Consistent locking from the shortcut or indicator menu
 - Emergency unlock with `Esc` five times or right-click three times
 - Automatic five-minute safety timeout
@@ -40,11 +41,13 @@ gnome-extensions enable paws-off@lucafucci.github.com
 ## Usage
 
 - Choose the lock mode from the top-bar indicator. The choice is saved across logins.
-- Press `Ctrl+Alt+K` while unlocked to apply the selected mode.
-- Press `Ctrl+Alt+K` again to restore input.
+- Press the configured shortcut (`Ctrl+Alt+K` by default) while unlocked to apply the selected mode.
+- Press the same shortcut again to restore input.
 - Choose **Lock now** from the top-bar menu for the same behaviour as the shortcut.
+- Choose **Shortcut** in the indicator and press a new key combination to change it.
+- Choose **? How Paws Off works** for an in-app guide and emergency-unlock reminder.
 
-Use `Ctrl+Alt+K` or press `Esc` five times to unlock. When the mouse is blocked, right-click three times is an additional emergency unlock. The safety timeout restores input automatically after five minutes.
+Use your configured shortcut or press `Esc` five times to unlock. When the mouse is blocked, right-click three times is an additional emergency unlock. The safety timeout restores input automatically after five minutes.
 
 Enable **Keep awake (no lock/suspend)** while a long-running job is active. It affects only automatic idle behaviour and resets to off at the next login or when the extension is disabled.
 
